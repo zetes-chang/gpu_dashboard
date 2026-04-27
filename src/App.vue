@@ -2,13 +2,16 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import {
+  Activity,
   Bell,
   Boxes,
   ChevronDown,
   CircleDollarSign,
   ClipboardList,
+  Cpu,
   Expand,
   Focus,
+  Gauge,
   Home,
   Image as ImageIcon,
   Network,
@@ -16,15 +19,26 @@ import {
   RefreshCw,
   Settings,
   ShieldAlert,
-  UserRound
+  UserRound,
+  Zap
 } from 'lucide-vue-next'
 
 const backgroundMode = ref('image')
 const activeNav = ref('总览')
 const activeCluster = ref('Shanghai-A')
 const selectedStatus = ref('all')
+const activeMetric = ref('realtime')
 const trendRange = ref('24小时')
+const trendMetric = ref('算力使用率')
 const selectedTask = ref(0)
+const selectedResourceType = ref('NVIDIA A100 40GB')
+const alertCount = ref(12)
+const focusMode = ref(true)
+const immersiveMode = ref(false)
+const viewMode3d = ref(false)
+const isRefreshing = ref(false)
+const currentTime = ref('')
+const historyTaskTotal = ref(12600)
 
 const chartRefs = {
   resource: ref(null),
@@ -39,6 +53,9 @@ const chartRefs = {
 const charts = new Map()
 let timer = 0
 let rowTimer = 0
+let clockTimer = 0
+let refreshTimeout = 0
+let resizeObserver
 
 const navItems = [
   { label: '总览', icon: Home },
@@ -63,6 +80,8 @@ const clusters = [
   { id: 'Hangzhou-D', label: 'Hangzhou-D', bottom: '15%', left: '38%' }
 ]
 
+const trendMetricOptions = ['算力使用率', 'GPU 使用率', '排队压力']
+
 const sceneViewClass = computed(() => `view-${activeCluster.value.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`)
 
 const coreCurrent = computed(() => {
@@ -77,13 +96,16 @@ const coreCurrent = computed(() => {
 const metricCards = computed(() => {
   const item = clusterData[activeCluster.value]
   return [
-    { label: '实时算力 (FP16)', value: item.realtime.toFixed(2), unit: 'PFLOPS', delta: '3.2%', trend: 'up' },
-    { label: '分配算力', value: item.allocated.toFixed(2), unit: 'PFLOPS', delta: '2.1%', trend: 'up' },
-    { label: '空闲算力', value: item.idle.toFixed(2), unit: 'PFLOPS', delta: '5.4%', trend: 'up', accent: true },
-    { label: '任务运行中', value: item.running, unit: '', delta: '8', trend: 'up', compact: true },
-    { label: '排队任务', value: item.queue, unit: '', delta: '2', trend: 'down', compact: true }
+    { id: 'realtime', icon: Zap, label: '实时算力 (FP16)', value: item.realtime.toFixed(2), unit: 'PFLOPS', delta: '3.2%', trend: 'up' },
+    { id: 'allocated', icon: Cpu, label: '分配算力', value: item.allocated.toFixed(2), unit: 'PFLOPS', delta: '2.1%', trend: 'up' },
+    { id: 'idle', icon: Activity, label: '空闲算力', value: item.idle.toFixed(2), unit: 'PFLOPS', delta: '5.4%', trend: 'up', accent: true },
+    { id: 'running', icon: Play, label: '任务运行中', value: item.running, unit: '', delta: '8', trend: 'up', compact: true },
+    { id: 'queue', icon: ClipboardList, label: '排队任务', value: item.queue, unit: '', delta: '2', trend: 'down', compact: true },
+    { id: 'load', icon: Gauge, label: '集群负载', value: `${Math.round(item.load)}%`, unit: '', delta: '1.6%', trend: 'up', compact: true }
   ]
 })
+
+const activeMetricCard = computed(() => metricCards.value.find((card) => card.id === activeMetric.value) || metricCards.value[0])
 
 const taskRows = [
   { name: '大模型训练任务-0821', user: 'zhangwei', cards: 64, time: '02:35:42', status: '运行中' },
@@ -103,20 +125,34 @@ const filteredTasks = computed(() => {
   return taskRows.filter((row) => row.status === selectedStatus.value)
 })
 
-const resourceRows = [
+const resourceRows = reactive([
   { type: 'NVIDIA A100 40GB', cards: 256, usage: 72, avg: 65 },
   { type: 'NVIDIA H100 80GB', cards: 128, usage: 64, avg: 53 },
   { type: 'NVIDIA A800 80GB', cards: 64, usage: 60, avg: 48 },
   { type: 'NVIDIA L40S 46GB', cards: 64, usage: 55, avg: 42 },
   { type: '国产加速卡 64GB', cards: 180, usage: 47, avg: 37 }
-]
+])
 
-const taskStatusLegend = [
-  { label: '运行中', value: 78, percent: '59%', color: '#2563ff' },
-  { label: '排队中', value: 32, percent: '24%', color: '#f6a928' },
-  { label: '已完成', value: 18, percent: '13%', color: '#43c66b' },
-  { label: '失败', value: 4, percent: '3%', color: '#ef453e' }
-]
+const taskStatusLegend = computed(() => {
+  const active = clusterData[activeCluster.value]
+  const completed = Math.max(18, Math.round(active.running * 0.16))
+  const failed = Math.max(4, Math.round(active.queue * 0.12))
+  const items = [
+    { label: '运行中', value: active.running, color: '#2563ff' },
+    { label: '排队中', value: active.queue, color: '#f6a928' },
+    { label: '已完成', value: completed, color: '#43c66b' },
+    { label: '失败', value: failed, color: '#ef453e' }
+  ]
+  const total = items.reduce((sum, item) => sum + item.value, 0)
+  return items.map((item) => ({
+    ...item,
+    percent: `${Math.round((item.value / total) * 100)}%`
+  }))
+})
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value))
+}
 
 function timeLabels(length, startHour = 0, totalHours = 24) {
   return Array.from({ length }, (_, index) => {
@@ -143,13 +179,15 @@ function initChart(name, option) {
 
 function updateCharts() {
   const active = clusterData[activeCluster.value]
+  const realtimeTasks = active.running + active.queue
+  const historyValue = Math.round(historyTaskTotal.value / 100) / 10
   initChart('resource', resourceOption())
   initChart('cardUsage', usagePieOption())
   initChart('coreTrend', coreTrendOption(active.load))
-  initChart('realtimeGauge', gaugeOption(328, 1000, '#7ef2ff', '占比 32.8%'))
-  initChart('historyGauge', gaugeOption(12600, 20000, '#246dff', '占比 63.0%', '12.6K'))
-  initChart('usageTrend', usageTrendOption(active.load))
-  initChart('taskStatus', taskStatusOption(active.running))
+  initChart('realtimeGauge', gaugeOption(realtimeTasks, 1000, '#7ef2ff', `占比 ${((realtimeTasks / 1000) * 100).toFixed(1)}%`))
+  initChart('historyGauge', gaugeOption(historyTaskTotal.value, 20000, '#246dff', `占比 ${((historyTaskTotal.value / 20000) * 100).toFixed(1)}%`, `${historyValue}K`))
+  initChart('usageTrend', usageTrendOption(active))
+  initChart('taskStatus', taskStatusOption())
 }
 
 function resourceOption() {
@@ -197,10 +235,22 @@ function coreTrendOption(load) {
   ], { top: 12, right: 8, bottom: 18, left: 6, containLabel: true })
 }
 
-function usageTrendOption(load) {
-  const points = trendRange.value === '12小时'
+function usageTrendOption(active) {
+  const load = Math.round(active.load)
+  const basePoints = trendRange.value === '12小时'
     ? [60, 65, 62, 72, 69, 78, 85, 81, 76, 71, 72, 68, load]
     : [58, 63, 61, 70, 66, 75, 71, 86, 82, 80, 73, 68, 70, 63, 66, 78, 86, 74, 65, 59, 63, 72, 83, 78, load]
+  const latest = trendMetric.value === '排队压力'
+    ? Math.round((active.queue / Math.max(1, active.running + active.queue)) * 100)
+    : trendMetric.value === 'GPU 使用率'
+      ? Math.round(clamp(active.load + 7, 0, 100))
+      : Math.round(active.load)
+  const offset = trendMetric.value === '排队压力' ? -38 : trendMetric.value === 'GPU 使用率' ? 7 : 0
+  const points = basePoints.map((point, index) => (
+    index === basePoints.length - 1
+      ? latest
+      : Math.round(clamp(point + offset + Math.sin(index * 0.8) * 3, 0, 100))
+  ))
   const labels = timeLabels(points.length, 0, trendRange.value === '12小时' ? 12 : 24)
   return {
     color: ['#4d82ff'],
@@ -213,7 +263,7 @@ function usageTrendOption(load) {
       textStyle: { color: '#dce9ff' },
       formatter: (params) => [
         params[0]?.axisValue || '',
-        ...params.map((item) => `${item.marker}${item.seriesName || '使用率'}: ${item.value}%`)
+        ...params.map((item) => `${item.marker}${item.seriesName || trendMetric.value}: ${item.value}%`)
       ].join('<br/>')
     },
     xAxis: {
@@ -233,6 +283,7 @@ function usageTrendOption(load) {
     },
     series: [{
       type: 'line',
+      name: trendMetric.value,
       smooth: true,
       symbol: 'none',
       lineStyle: { width: 2 },
@@ -322,9 +373,11 @@ function gaugeOption(value, max, color, detail, displayValue = value) {
   }
 }
 
-function taskStatusOption(total) {
+function taskStatusOption() {
+  const items = taskStatusLegend.value
+  const total = items.reduce((sum, item) => sum + item.value, 0)
   return {
-    color: ['#2563ff', '#f6a928', '#43c66b', '#ef453e'],
+    color: items.map((item) => item.color),
     graphic: {
       elements: [{
         type: 'text',
@@ -345,7 +398,7 @@ function taskStatusOption(total) {
       center: ['41%', '53%'],
       label: { show: false },
       labelLine: { show: false },
-      data: taskStatusLegend.map((item) => ({ value: item.value, name: item.label }))
+      data: items.map((item) => ({ value: item.value, name: item.label }))
     }]
   }
 }
@@ -354,36 +407,109 @@ function selectCluster(id) {
   activeCluster.value = id
 }
 
+function selectMetric(id) {
+  activeMetric.value = id
+}
+
 function setStatus(status) {
   selectedStatus.value = selectedStatus.value === status ? 'all' : status
   selectedTask.value = 0
+}
+
+function cycleTrendMetric() {
+  const currentIndex = trendMetricOptions.indexOf(trendMetric.value)
+  trendMetric.value = trendMetricOptions[(currentIndex + 1) % trendMetricOptions.length]
+}
+
+function selectResource(row) {
+  selectedResourceType.value = row.type
+  activeMetric.value = 'load'
+}
+
+function updateLiveTime() {
+  currentTime.value = new Intl.DateTimeFormat('zh-CN', {
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  }).format(new Date()).replace(/\//g, '-')
+}
+
+function mutateCluster(item, intensity = 1) {
+  item.realtime = clamp(item.realtime + (Math.random() - 0.46) * 1.8 * intensity, 62, 96)
+  item.allocated = clamp(item.allocated + (Math.random() - 0.48) * 1.2 * intensity, 42, item.realtime - 7)
+  item.idle = Math.max(5, item.realtime - item.allocated)
+  item.running = Math.round(clamp(item.running + Math.round((Math.random() - 0.43) * 5 * intensity), 72, 180))
+  item.queue = Math.round(clamp(item.queue + Math.round((Math.random() - 0.52) * 4 * intensity), 8, 56))
+  item.load = clamp(item.load + (Math.random() - 0.5) * 4 * intensity, 48, 92)
+}
+
+function mutateResourceRows(intensity = 1) {
+  resourceRows.forEach((row) => {
+    row.usage = Math.round(clamp(row.usage + (Math.random() - 0.45) * 4 * intensity, 36, 88))
+    row.avg = Math.round(clamp(row.avg * 0.82 + row.usage * 0.18 + (Math.random() - 0.5) * 2, 30, 82))
+  })
+}
+
+function triggerRefresh() {
+  window.clearTimeout(refreshTimeout)
+  isRefreshing.value = true
+  mutateCluster(clusterData[activeCluster.value], 1.5)
+  mutateResourceRows(1.2)
+  historyTaskTotal.value = Math.min(20000, historyTaskTotal.value + Math.round(6 + Math.random() * 18))
+  alertCount.value = Math.min(18, alertCount.value + 1)
+  updateLiveTime()
+  updateCharts()
+  refreshTimeout = window.setTimeout(() => {
+    isRefreshing.value = false
+  }, 720)
+}
+
+function acknowledgeAlert() {
+  alertCount.value = Math.max(0, alertCount.value - 1)
 }
 
 function resizeCharts() {
   charts.forEach((chart) => chart.resize())
 }
 
-watch([activeCluster, trendRange], () => nextTick(updateCharts))
+watch([activeCluster, trendRange, trendMetric], () => nextTick(updateCharts))
 
 onMounted(() => {
-  nextTick(updateCharts)
+  updateLiveTime()
+  nextTick(() => {
+    updateCharts()
+    resizeObserver = new ResizeObserver(() => resizeCharts())
+    Object.values(chartRefs).forEach((item) => {
+      if (item.value) resizeObserver.observe(item.value)
+    })
+    requestAnimationFrame(resizeCharts)
+  })
   window.addEventListener('resize', resizeCharts)
   timer = window.setInterval(() => {
-    const item = clusterData[activeCluster.value]
-    item.realtime = Math.max(62, Math.min(96, item.realtime + (Math.random() - 0.48) * 1.8))
-    item.load = Math.max(48, Math.min(88, item.load + (Math.random() - 0.5) * 4))
+    mutateCluster(clusterData[activeCluster.value])
+    mutateResourceRows()
+    historyTaskTotal.value = Math.min(20000, historyTaskTotal.value + Math.round(2 + Math.random() * 9))
+    if (Math.random() > 0.62) alertCount.value = Math.min(18, alertCount.value + 1)
     updateCharts()
   }, 4200)
   rowTimer = window.setInterval(() => {
     const rows = filteredTasks.value.length || 1
     selectedTask.value = (selectedTask.value + 1) % rows
   }, 2600)
+  clockTimer = window.setInterval(updateLiveTime, 1000)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', resizeCharts)
   window.clearInterval(timer)
   window.clearInterval(rowTimer)
+  window.clearInterval(clockTimer)
+  window.clearTimeout(refreshTimeout)
+  resizeObserver?.disconnect()
   charts.forEach((chart) => chart.dispose())
 })
 </script>
@@ -427,9 +553,9 @@ onBeforeUnmount(() => {
             视频
           </button>
         </div>
-        <button class="icon-button alert-btn" aria-label="通知">
+        <button class="icon-button alert-btn" :class="{ active: alertCount > 9 }" aria-label="通知" @click="acknowledgeAlert">
           <Bell :size="20" />
-          <b>12</b>
+          <b v-if="alertCount" :key="alertCount">{{ alertCount }}</b>
         </button>
         <button class="user-chip">
           <UserRound :size="17" />
@@ -516,25 +642,37 @@ onBeforeUnmount(() => {
         </section>
 
         <section class="status-strip">
-          <span>更新时间：2025-05-20 14:30:00</span>
+          <span>更新时间：{{ currentTime }}</span>
           <i></i>
           <span>自动刷新（60s）</span>
         </section>
       </aside>
 
-      <section class="main-stage">
+      <section :class="['main-stage', { 'is-focus': focusMode, 'is-immersive': immersiveMode, 'is-3d': viewMode3d }]">
         <div class="stage-head">
-          <h1>集群算力可视化 <span>ⓘ</span></h1>
+          <div class="stage-title-row">
+            <h1>集群算力可视化 <span>ⓘ</span></h1>
+            <div class="live-focus">
+              <Activity :size="15" />
+              <span>{{ activeMetricCard.label }}</span>
+            </div>
+          </div>
           <div class="metric-cards">
-            <article
+            <button
               v-for="card in metricCards"
               :key="card.label"
-              :class="['metric-card', { accent: card.accent, compact: card.compact }]"
+              type="button"
+              :class="['metric-card', { accent: card.accent, compact: card.compact, active: activeMetric === card.id }]"
+              :aria-pressed="activeMetric === card.id"
+              @click="selectMetric(card.id)"
             >
-              <span>{{ card.label }}</span>
-              <strong>{{ card.value }} <em>{{ card.unit }}</em></strong>
+              <div class="metric-card-head">
+                <component :is="card.icon" :size="16" />
+                <span>{{ card.label }}</span>
+              </div>
+              <strong class="metric-value" :key="`${card.id}-${card.value}`">{{ card.value }} <em>{{ card.unit }}</em></strong>
               <small>较昨日 <b :class="card.trend"> {{ card.trend === 'up' ? '↑' : '↓' }} {{ card.delta }}</b></small>
-            </article>
+            </button>
           </div>
         </div>
 
@@ -550,10 +688,12 @@ onBeforeUnmount(() => {
           </button>
 
           <div class="stage-toolbar">
-            <button title="刷新"><RefreshCw :size="18" /></button>
-            <button title="3D 视图">3D</button>
-            <button title="聚焦"><Focus :size="18" /></button>
-            <button title="全屏"><Expand :size="18" /></button>
+            <button :class="{ active: isRefreshing }" title="刷新" @click="triggerRefresh">
+              <RefreshCw :class="{ spinning: isRefreshing }" :size="18" />
+            </button>
+            <button :class="{ active: viewMode3d }" title="3D 视图" @click="viewMode3d = !viewMode3d">3D</button>
+            <button :class="{ active: focusMode }" title="聚焦" @click="focusMode = !focusMode"><Focus :size="18" /></button>
+            <button :class="{ active: immersiveMode }" title="全屏" @click="immersiveMode = !immersiveMode"><Expand :size="18" /></button>
           </div>
         </div>
 
@@ -571,7 +711,7 @@ onBeforeUnmount(() => {
           <div class="panel-head">
             <h2>资源使用趋势</h2>
             <div class="select-row">
-              <button><span>算力使用率</span><ChevronDown :size="14" /></button>
+              <button @click="cycleTrendMetric"><span>{{ trendMetric }}</span><ChevronDown :size="14" /></button>
               <button @click="trendRange = trendRange === '24小时' ? '12小时' : '24小时'">
                 <span>{{ trendRange }}</span><ChevronDown :size="14" />
               </button>
@@ -589,6 +729,7 @@ onBeforeUnmount(() => {
                 v-for="item in taskStatusLegend"
                 :key="item.label"
                 :class="{ active: selectedStatus === item.label }"
+                :style="{ '--legend-color': item.color }"
                 @click="setStatus(item.label)"
               >
                 <i :style="{ background: item.color }"></i>
@@ -612,7 +753,12 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in resourceRows" :key="row.type">
+              <tr
+                v-for="row in resourceRows"
+                :key="row.type"
+                :class="{ selected: selectedResourceType === row.type }"
+                @click="selectResource(row)"
+              >
                 <td>{{ row.type }}</td>
                 <td>{{ row.cards }}</td>
                 <td><span class="bar"><i :style="{ width: row.usage + '%' }"></i></span>{{ row.usage }}%</td>
